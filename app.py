@@ -49,7 +49,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # Visual v1.7 (inspirado no Descarrega: cartões, cabeçalho, cor por pessoa).
 # Só visual — nenhuma função muda.
@@ -118,6 +118,119 @@ def event_folder(base, date_str, event_name):
     return Path(base) / f"{date_str}_{sanitize(event_name)}"
 
 
+# ---------- identificação por QR Code (v2.1.0; nasceu na v1.9.0) ----------
+# Cada profissional/câmera tem um arquivo de identificação, um PNG com o QR
+# Code, que fica na RAIZ do cartão dele. O nome do arquivo carrega a
+# identidade (o app identifica pelo nome, não decodificando os pixels do QR:
+# decodificar exigiria OpenCV, que faria o .exe pular de ~18 MB para ~60 MB,
+# sem ganhar nada — o QR dentro do arquivo é a mesma identidade, para
+# imprimir e ler no celular).
+ID_PREFIX = "EA-ID-"
+ID_SUFFIX = ".png"
+ID_FOLDER = "identificacoes"
+
+
+def id_filename(name):
+    """Nome do arquivo de identificação de um profissional/câmera."""
+    return f"{ID_PREFIX}{sanitize(name)}{ID_SUFFIX}"
+
+
+def id_name_from_filename(fname):
+    """Nome (já sanitizado) a partir do nome do arquivo de ID, ou None."""
+    fname = Path(fname).name
+    if fname.startswith(ID_PREFIX) and fname.lower().endswith(ID_SUFFIX):
+        name = fname[len(ID_PREFIX):-len(ID_SUFFIX)]
+        return name or None
+    return None
+
+
+def is_id_file(path):
+    """True se o caminho é um arquivo de identificação (QR) do programa."""
+    return id_name_from_filename(path) is not None
+
+
+def find_card_ids(source):
+    """Arquivos de identificação na RAIZ do cartão: [(nome, caminho)]."""
+    source = Path(source)
+    ids = []
+    try:
+        entries = list(source.iterdir())
+    except OSError:
+        return ids
+    for entry in sorted(entries):
+        if entry.is_file() and is_id_file(entry):
+            name = id_name_from_filename(entry)
+            if name:
+                ids.append((name, entry))
+    return ids
+
+
+def _id_font(size):
+    """Fonte para o nome no PNG de identificação (tenta o tamanho pedido)."""
+    try:
+        from PIL import ImageFont
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+    except Exception:
+        return None
+
+
+def generate_id_png(name, out_path):
+    """Gera o PNG de identificação: QR Code + nome em texto grande.
+
+    O QR carrega "EA-ID:<nome>" (independente de evento: o mesmo arquivo
+    serve em todos os eventos daquele profissional). O nome em texto existe
+    para conferir com o olho se o QR não decodificar. Exige a biblioteca
+    `qrcode` (instalada no build; ver requirements.txt).
+    """
+    import qrcode
+    from PIL import Image, ImageDraw, ImageFont
+
+    safe = sanitize(name)
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
+    qr.add_data(f"EA-ID:{safe}")
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    label = safe.replace("_", " ")
+    font = _id_font(30) or ImageFont.load_default()
+    probe = Image.new("RGB", (10, 10), "white")
+    draw = ImageDraw.Draw(probe)
+    bbox = draw.textbbox((0, 0), label, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+    width = max(qr_img.width, text_w + 40)
+    height = qr_img.height + text_h + 50
+    img = Image.new("RGB", (width, height), "white")
+    img.paste(qr_img, ((width - qr_img.width) // 2, 10))
+    draw = ImageDraw.Draw(img)
+    draw.text(((width - text_w) // 2 - bbox[0], qr_img.height + 25 - bbox[1]), label,
+              fill="black", font=font)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def id_master_path(event_root, name):
+    """Caminho da cópia-mestre do ID na pasta do evento (nunca se perde)."""
+    return Path(event_root) / ID_FOLDER / id_filename(name)
+
+
+def write_id_to_card(name, card_root, event_root):
+    """Garante a cópia-mestre no evento e grava o ID na raiz do cartão.
+
+    Devolve o caminho do arquivo no cartão. Não apaga nada do cartão.
+    """
+    master = id_master_path(event_root, name)
+    if not master.exists():
+        generate_id_png(name, master)
+    dest = Path(card_root) / id_filename(name)
+    shutil.copy2(master, dest)
+    return dest
+
+
 def scan_source(source):
     """Varre o cartão recursivamente. Retorna (arquivos, outros)."""
     source = Path(source)
@@ -129,6 +242,9 @@ def scan_source(source):
             try:
                 size = p.stat().st_size
             except OSError:
+                continue
+            if is_id_file(p):
+                # Arquivo de identificação (QR): não é foto nem "outro".
                 continue
             kind = classify(p)
             if kind is None:
@@ -743,7 +859,7 @@ def run_copy(files, dests, copy_jpg=True, copy_video=True, log=None):
 
 def write_report(event_root, professional, source, files, report, leva=None,
                  suspects=None, rollover_warnings=None, verified_count=0,
-                 mode_label="Profissional"):
+                 mode_label="Profissional", card_id=None):
     event_root.mkdir(parents=True, exist_ok=True)
     path = event_root / "relatorio-descarga.txt"
     counts = {}
@@ -764,6 +880,8 @@ def write_report(event_root, professional, source, files, report, leva=None,
     ]
     if verified_count:
         lines.append(f"Já conferidos (retomada, sem recopiar): {verified_count}")
+    if card_id:
+        lines.append(f"Identificação (QR): cartão identificado automaticamente como {card_id}.")
     if suspects:
         lines.append("ALERTA — podem estar corrompidos/interrompidos (copiados mesmo assim; não formate o cartão antes de ver):")
         lines.extend(f"  - {name} ({reason})" for name, reason in suspects[:20])
@@ -881,6 +999,9 @@ class App:
         self.rollover_post = {}
         self.rollover_warnings = []
         self.verified_count = 0
+        self.card_id = None
+        self._last_source = None
+        self._job_card_id = None
         self.msg_queue = queue.Queue()
         self.copying = False
         self._build()
@@ -1030,6 +1151,15 @@ class App:
         self.btn_open.pack(side="left", **pad)
         self.btn_eject = ttk.Button(btns, text="Ejetar com segurança", command=self.eject_card, state="disabled")
         self.btn_eject.pack(side="left", **pad)
+
+        # Identificações (QR) numa linha própria: na fileira de botões não cabia
+        # e o botão ficava cortado na borda direita da janela.
+        idrow = ttk.Frame(frm)
+        idrow.pack(fill="x", pady=(0, 6), before=overview_anchor)
+        self.btn_ids = ttk.Button(idrow, text="Identificações (QR)...", command=self.open_id_dialog)
+        self.btn_ids.pack(side="left", **pad)
+        ttk.Label(idrow, text="Gere o QR Code de cada profissional e copie para o cartão dele — o programa identifica o cartão sozinho na análise.",
+                  style="Muted.TLabel", wraplength=560, justify="left").pack(side="left", **pad)
 
         # Cartões de destino (visual do mockup): cartão branco com título dentro,
         # texto de espaço e barra verde — sem o LabelFrame antigo.
@@ -1348,6 +1478,21 @@ class App:
             messagebox.showerror("Origem", "Não use a pasta base D: como origem do cartão.")
             return
         self.scan, self.others = scan_source(source)
+        # Identificação por QR: um arquivo EA-ID-<nome>.png na raiz do cartão
+        # identifica o profissional sozinho (o campo sempre traz o último nome
+        # e podia ser esquecido sem trocar, descarregando na pasta errada).
+        _ids = find_card_ids(source)
+        self.card_id = None
+        _id_txt = ""
+        if len(_ids) == 1:
+            self.card_id = _ids[0][0]
+            self.prof_var.set(self.card_id)
+            _id_txt = f"\nIdentificação (QR): cartão identificado automaticamente como {self.card_id}."
+        elif len(_ids) > 1:
+            _names = ", ".join(n for n, _p in _ids)
+            _id_txt = (f"\nIdentificação (QR): mais de um arquivo de ID no cartão ({_names}) — "
+                       "confira e escolha o profissional manualmente.")
+            self._log(f"ID QR: mais de um no cartão ({_names}) — sem preenchimento automático.")
         from dashboard import update_media_cards
         update_media_cards(self, fmt_bytes)
         self.suspects = corruption_alerts(self.scan, source)
@@ -1406,7 +1551,7 @@ class App:
             f"Encontrados: JPG={counts.get('jpg', 0)}  RAW={counts.get('raw', 0)}  "
             f"Vídeo={counts.get('video', 0)}  Áudio={counts.get('audio', 0)}  Outros ignorados={self.others}\n"
             f"Leva: Cartao_{leva_preview}  •  Primário em D: (01, 03, 05): {fmt_bytes(primary)}  •  Livre em D:: {free_txt}  •  {ok}{pair_txt}{ext_txt}{_verified_txt}{_suspect_txt}{_rollover_txt}" + ("\nCópias DESLIGADAS — só primário (mais rápido); faça o backup manual depois." if not self.copy_enabled_var.get() else "") + f"\n"
-            f"Destino primário: {root}"
+            f"Destino primário: {root}" + _id_txt
         )
         # Barra de espaço ao vivo (D: e, se houver, pasta de cópias).
         try:
@@ -1515,7 +1660,8 @@ class App:
             write_report(root, prof, source, files, report, leva=leva,
                          suspects=[(n, r) for n, r in corruption_alerts(files, source)],
                          rollover_warnings=_rollover_warnings,
-                         mode_label=settings["mode_label"])
+                         mode_label=settings["mode_label"],
+                         card_id=getattr(self, "_job_card_id", None))
             append_history(root, prof, leva, source, files, report)
             self.msg_queue.put(("job_state", (source, prof, "Conferido" if report["failed"] == 0 else "Falha — ver relatório")))
             self.msg_queue.put(("log", f"Cartão {prof} / Cartao_{leva} registrado no checklist."))
@@ -1569,6 +1715,9 @@ class App:
         # Freeze Tk values on the UI thread; changing a field cannot redirect an active job.
         self._job_settings = {"copy_flags": (_cj, _cv, _cr, _ca), "external_base": ext_base,
                               "verify_hash": self.hash_var.get(), "mode_label": self._mode_label()}
+        # A identificação por QR vale só para a descarga de um cartão só;
+        # na fila, cada cartão tem seu profissional informado ao adicionar.
+        self._job_card_id = self.card_id if len(jobs) == 1 else None
         self.copying = True
         self.last_success = False
         self.btn_eject.config(state="disabled")
@@ -1591,9 +1740,12 @@ class App:
             if not self.scan:
                 messagebox.showinfo("Nada para copiar", "Nenhum JPG, RAW ou vídeo encontrado no cartão.")
                 return
+        self._last_source = self.source_var.get().strip()
         self._start_jobs([(self.source_var.get().strip(), self.prof_var.get().strip(), list(self.scan), self.others)])
 
     def start_queue(self):
+        self.card_id = None
+        self._last_source = None
         if not self.queue_items:
             messagebox.showinfo("Fila vazia", "Adicione pelo menos um cartão à fila.")
             return
@@ -1679,6 +1831,7 @@ class App:
                             f"Copiados: {report['copied']}\nPulados (já existiam): {report['skipped']}\n"
                             f"Falhas: 0\n\nO cartão NÃO foi apagado.\nAs pastas de sincronização só receberam arquivos completos.\n"
                             "Depois de conferir as pastas, use “Ejetar com segurança”.")
+                        self._offer_return_card_id(report_path)
                     else:
                         messagebox.showwarning(
                             "Descarga com falhas",
@@ -1711,6 +1864,164 @@ class App:
         os.startfile(str(root)) if os.name == "nt" else None
         if os.name != "nt":
             self._log(f"Pasta do evento: {root}")
+
+    def _offer_return_card_id(self, report_path):
+        """Depois da descarga, oferece devolver o ID (QR) ao cartão.
+
+        O arquivo de identificação some quando o cartão é formatado; a
+        cópia-mestre fica na pasta do evento. Devolver agora garante que o
+        cartão volta para o fotógrafo já identificado para o próximo uso.
+        Só pergunta quando este cartão tinha um ID detectado na análise e a
+        descarga terminou sem falhas (com falhas, o cartão não deve ser
+        formatado mesmo).
+        """
+        card_id = getattr(self, "card_id", None)
+        source = getattr(self, "_last_source", None)
+        root = Path(report_path).parent if report_path else None
+        if not card_id or not source or not root:
+            return
+        fname = id_filename(card_id)
+        if (Path(source) / fname).exists():
+            msg = (f"O cartão é de {card_id} e o arquivo de identificação ({fname}) "
+                   "ainda está nele.\n\nQuando o cartão for formatado, o arquivo some. "
+                   "Quer gravar o arquivo de novo no cartão agora, para ele voltar identificado?")
+        else:
+            msg = (f"O cartão é de {card_id}, mas o arquivo de identificação ({fname}) "
+                   "não está mais nele.\n\nQuer gravar o arquivo no cartão agora, para ele voltar identificado?")
+        if not messagebox.askyesno("Identificação (QR)", msg):
+            self._log(f"ID (QR) de {card_id} NÃO devolvido ao cartão — a cópia-mestre está em {root / ID_FOLDER}.")
+            return
+        try:
+            dest = write_id_to_card(card_id, source, root)
+            self._log(f"ID (QR) de {card_id} devolvido ao cartão: {dest}.")
+            with open(report_path, "a", encoding="utf-8") as fh:
+                fh.write(f"Identificação (QR): arquivo de {card_id} devolvido ao cartão.\n")
+        except Exception as exc:
+            messagebox.showerror("Identificação (QR)", f"Não foi possível gravar o ID no cartão: {exc}")
+
+    def _open_id_folder(self, event_root):
+        folder = Path(event_root) / ID_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(folder))
+        else:
+            self._log(f"Pasta das identificações: {folder}")
+
+    def open_id_dialog(self):
+        """Janela de identificações (QR), em CustomTkinter como o tema neon.
+
+        Gera um PNG de identificação por profissional/câmera, grava o ID na
+        raiz do cartão e abre a pasta das cópias-mestre do evento. O `qrcode`
+        é importado só na hora de gerar: sem ele, a geração avisa em vez de
+        quebrar o programa.
+        """
+        try:
+            import customtkinter as ctk
+        except ImportError:
+            messagebox.showerror("Identificações (QR)", "A biblioteca customtkinter não está instalada. Baixe a versão nova do programa.")
+            return
+        try:
+            root = self._event_root()
+        except ValueError as exc:
+            messagebox.showerror("Evento", str(exc))
+            return
+        key = "cameras" if self.mode_var.get() == "multicam" else "professionals"
+        names = list(self.config.get(key) or [])
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("Identificações (QR)")
+        dlg.geometry("540x620")
+        dlg.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(dlg, text="Cada profissional tem um arquivo de identificação (QR Code) "
+                               "na raiz do cartão dele. Na análise, o programa lê o nome do "
+                               "arquivo e preenche o profissional sozinho — sem depender do "
+                               "campo, que sempre traz o último nome.",
+                     wraplength=500, justify="left", font=("Segoe UI", 13)).grid(
+                         row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
+        list_frame = ctk.CTkScrollableFrame(dlg, height=240)
+        list_frame.grid(row=1, column=0, sticky="nsew", padx=16, pady=4)
+        dlg.grid_rowconfigure(1, weight=1)
+        check_vars = {}
+
+        def refresh_list():
+            for w in list_frame.winfo_children():
+                w.destroy()
+            check_vars.clear()
+            for n in names:
+                var = tk.BooleanVar(value=True)
+                check_vars[n] = var
+                ctk.CTkCheckBox(list_frame, text=n, variable=var,
+                                font=("Segoe UI", 14)).pack(anchor="w", padx=8, pady=3)
+
+        def selected_names():
+            return [n for n, v in check_vars.items() if v.get()]
+
+        status_var = tk.StringVar(value="")
+        status = ctk.CTkLabel(dlg, textvariable=status_var, wraplength=500,
+                              justify="left", font=("Segoe UI", 12))
+        status.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 12))
+
+        def generate():
+            sel = selected_names()
+            if not sel:
+                messagebox.showerror("Identificações (QR)", "Selecione ao menos um nome.")
+                return
+            try:
+                for n in sel:
+                    generate_id_png(n, id_master_path(root, n))
+            except ImportError:
+                messagebox.showerror("Identificações (QR)", "A biblioteca qrcode não está instalada no programa. Baixe a versão nova do programa.")
+                return
+            except Exception as exc:
+                messagebox.showerror("Identificações (QR)", f"Não foi possível gerar: {exc}")
+                return
+            status_var.set(f"Gerados {len(sel)} QR Codes em {root / ID_FOLDER}.")
+            self._log(f"ID (QR): gerados {len(sel)} em {root / ID_FOLDER}.")
+
+        def copy_to_card():
+            sel = selected_names()
+            if len(sel) != 1:
+                messagebox.showerror("Identificações (QR)", "Selecione exatamente um nome para copiar o ID dele ao cartão.")
+                return
+            card = self.source_var.get().strip()
+            if not card or not Path(card).is_dir():
+                messagebox.showerror("Identificações (QR)", "Escolha primeiro o cartão (pasta de origem) na tela principal.")
+                return
+            try:
+                dest = write_id_to_card(sel[0], card, root)
+            except ImportError:
+                messagebox.showerror("Identificações (QR)", "A biblioteca qrcode não está instalada no programa. Baixe a versão nova do programa.")
+                return
+            except Exception as exc:
+                messagebox.showerror("Identificações (QR)", f"Não foi possível copiar: {exc}")
+                return
+            status_var.set(f"ID de {sel[0]} copiado para o cartão: {dest}.")
+            self._log(f"ID (QR) de {sel[0]} copiado para o cartão {card}.")
+
+        def add_name():
+            new = sanitize(entry_var.get().strip())
+            if not new:
+                return
+            if new not in names:
+                names.append(new)
+                self.config[key] = names
+                self._save_current_config()
+                refresh_list()
+            entry_var.set("")
+            status_var.set(f"{new} adicionado à lista.")
+
+        entry_var = tk.StringVar(value="")
+        add_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        add_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 4))
+        add_row.grid_columnconfigure(0, weight=1)
+        ctk.CTkEntry(add_row, textvariable=entry_var, placeholder_text="Novo nome (ex.: Fotografo_03)",
+                     font=("Segoe UI", 13)).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ctk.CTkButton(add_row, text="Adicionar", command=add_name, width=110).grid(row=0, column=1)
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(8, 4))
+        ctk.CTkButton(btn_row, text="Gerar QR Codes", command=generate).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btn_row, text="Copiar ID para o cartão", command=copy_to_card).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btn_row, text="Abrir pasta", command=lambda: self._open_id_folder(root)).pack(side="left")
+        refresh_list()
 
 
 def show_splash(root):

@@ -1,3 +1,40 @@
+# Editor Assistente v2.1.0 — identificação do fotógrafo por QR Code
+
+- **Identificação por QR Code:** botão "Identificações (QR)..." no painel
+  "Origem e identificação". Gera um arquivo de QR Code por profissional/câmera
+  (`EA-ID-<nome>.png`, com o QR e o nome em texto grande). O arquivo fica na
+  raiz do cartão do fotógrafo; na análise, o programa identifica o cartão
+  sozinho e preenche o profissional — sem depender do campo, que sempre traz
+  o último nome e podia ser esquecido sem trocar. A cópia-mestre de cada ID
+  fica na pasta do evento, em `identificacoes/`.
+- **Devolver o ID ao cartão:** depois de uma descarga sem falhas de um cartão
+  identificado, o programa pergunta se grava o arquivo de ID de novo no
+  cartão — porque o arquivo some quando o cartão é formatado. A resposta fica
+  no registro e no relatório. Com falhas, não pergunta (o cartão não deve ser
+  formatado mesmo).
+- O arquivo de ID não é copiado como foto nem contado nos "Outros ignorados".
+  Se houver mais de um arquivo de ID no cartão, o programa avisa e não
+  preenche o profissional. A fila de cartões não detecta ID (usa o nome
+  informado ao adicionar). O QR carrega `EA-ID:<nome>` e o nome do arquivo
+  identifica — não é preciso decodificar os pixels do QR.
+- Nada do 01 ao 08 mudou de número ou de lugar.
+
+# Editor Assistente v2.0.0 — interface neon
+
+- **Visual novo:** interface neon em CustomTkinter, tema escuro, janela maior
+  (1280x900). Painel "Origem e identificação" com origem, profissional/câmera,
+  modo e os botões Analisar e Adicionar à fila; cartões por tipo de mídia
+  (JPG, RAW, Vídeos, Áudio) com contagem; progresso grande; destinos
+  primário e de cópias com barras de espaço; fila de cartões e rodapé com
+  Descarregar, Descarregar fila, Ejetar e Ver relatório.
+- **O que não mudou:** as regras de descarga (copia, nunca move; nunca apaga
+  nem formata o cartão), a estrutura 01–08, levas, checklist, manifest,
+  retomada e alertas continuam iguais — só a tela mudou.
+- **Build novo:** as dependências vão em `requirements.txt` e o build gera
+  uma pasta (`editor-assistente-windows`, com o `EditorAssistente.exe`
+  dentro), não mais um .exe único. O workflow roda um teste rápido da
+  interface (`python app.py --smoke-test`) antes de compilar.
+
 # Editor Assistente v1.8.3 — evento em primeiro + trava do evento + cópias ocultas
 
 - **Evento em primeiro lugar:** o campo "1) Evento" (data + nome) agora
