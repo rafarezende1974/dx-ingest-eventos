@@ -1927,7 +1927,24 @@ class App:
             return
         key = "cameras" if self.mode_var.get() == "multicam" else "professionals"
         names = list(self.config.get(key) or [])
+        # Se a janela ja esta aberta, so traz ela para frente (nao abre outra).
+        existing = getattr(self, "_id_dialog", None)
+        if existing is not None and existing.winfo_exists():
+            existing.deiconify()
+            existing.lift()
+            existing.focus_set()
+            return
         dlg = ctk.CTkToplevel(self.root)
+        # Referencia guardada: sem ela, nada impede o coletor de lixo de
+        # fechar a janela. O <Destroy> limpa a referencia ao fechar.
+        self._id_dialog = dlg
+
+        def _on_destroy(event):
+            if event.widget is dlg:
+                self._id_dialog = None
+
+        dlg.bind("<Destroy>", _on_destroy, add="+")
+        dlg.transient(self.root)
         dlg.title("Identificações (QR)")
         dlg.geometry("540x620")
         dlg.grid_columnconfigure(0, weight=1)
@@ -2022,6 +2039,22 @@ class App:
         ctk.CTkButton(btn_row, text="Copiar ID para o cartão", command=copy_to_card).pack(side="left", padx=(0, 8))
         ctk.CTkButton(btn_row, text="Abrir pasta", command=lambda: self._open_id_folder(root)).pack(side="left")
         refresh_list()
+        # No Windows, o CTkToplevel esconde a janela por um instante para
+        # pintar a barra de titulo escura e depende de um temporizador para
+        # mostra-la de novo; se esse retorno falha, a janela some sem erro
+        # visivel. Garante a exibicao de novo, com a janela na frente.
+        def _reshow():
+            try:
+                if dlg.winfo_exists():
+                    dlg.deiconify()
+                    dlg.lift()
+                    dlg.focus_set()
+            except Exception:
+                pass
+
+        dlg.deiconify()
+        dlg.lift()
+        dlg.after(120, _reshow)
 
 
 def show_splash(root):
